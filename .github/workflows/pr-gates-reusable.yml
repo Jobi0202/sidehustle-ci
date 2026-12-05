@@ -9,6 +9,8 @@
 #   - `changes` (dorny/paths-filter) is the first job. Doc-only PRs (**/*.md, specs/**,
 #     .claude/rules/**, docs/**, LICENSE) set code=false, which SKIPS the expensive jobs
 #     (e2e + all three AI gates + eval). lint/typecheck/unit ALWAYS run as the floor.
+#     Callers may add their own text paths via the `content_paths` input (v4): a PR that
+#     only touches docs + those paths is treated the same way (unit tests still guard text).
 #   - Cheap before expensive: e2e and the AI gates only start after lint+typecheck are
 #     green (they are in `needs`), so a lint/type error never burns Playwright or LLM cost.
 #   - Playwright browsers are cached (~/.cache/ms-playwright, keyed on OS + version).
@@ -41,6 +43,16 @@ on:
         type: string
         required: false
         default: auto
+      content_paths:
+        # Optional, newline-separated glob list of CONTENT paths (e.g. `src/content/*`) that
+        # count like docs: a PR touching ONLY doc paths and these content paths sets code=false
+        # and skips e2e + the AI gates, exactly like a doc-only PR. lint / typecheck / unit (the
+        # floor) still run, so text-fidelity unit tests (e.g. legal texts) keep guarding the
+        # content. Default empty = unchanged v3 behaviour. Patterns must not contain quotes.
+        description: 'Extra glob paths (newline-separated) treated like docs for the cost gate.'
+        type: string
+        required: false
+        default: ''
     secrets:
       DEEPSEEK_API_KEY:
         required: false
@@ -72,18 +84,34 @@ jobs:
     outputs:
       code: ${{ steps.filter.outputs.code }}
     steps:
+      # Builds the paths-filter YAML: the fixed doc-only negations plus one negation per
+      # caller `content_paths` line. Empty input => identical filter to v3.
+      - name: Build path filter (docs + caller content paths)
+        id: build
+        env:
+          CONTENT_PATHS: ${{ inputs.content_paths }}
+        run: |
+          {
+            echo 'filters<<EOF_FILTERS'
+            echo 'code:'
+            for p in '**' '!**/*.md' '!specs/**' '!.claude/rules/**' '!docs/**' '!LICENSE'; do
+              printf "  - '%s'\n" "$p"
+            done
+            while IFS= read -r p; do
+              p="$(printf '%s' "$p" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+              [ -z "$p" ] && continue
+              case "$p" in
+                *\'*|*\"*) echo "::error::content_paths entry contains a quote: $p" >&2; exit 1 ;;
+              esac
+              printf "  - '!%s'\n" "$p"
+            done <<< "$CONTENT_PATHS"
+            echo 'EOF_FILTERS'
+          } >> "$GITHUB_OUTPUT"
       - uses: dorny/paths-filter@v4
         id: filter
         with:
           predicate-quantifier: 'every'
-          filters: |
-            code:
-              - '**'
-              - '!**/*.md'
-              - '!specs/**'
-              - '!.claude/rules/**'
-              - '!docs/**'
-              - '!LICENSE'
+          filters: ${{ steps.build.outputs.filters }}
 
   workflow-lint:
     name: Workflow Lint
