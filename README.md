@@ -28,6 +28,10 @@ the private caller repos inject their secrets at runtime via `secrets: inherit`.
   `codex-adversarial`, `architect-gate`) and the advisory `eval-gate`. `lint` / `typecheck` /
   `unit` always run as the cheap floor, so a doc-only PR still aggregates green and merges
   (`gates-green` forgives the skipped gates via alls-green `allowed-skips`).
+- **Caller text paths count like docs (v4).** Optional input `content_paths` (newline-separated
+  globs, e.g. `src/content/*`). A PR that only touches doc paths plus these paths skips `e2e` and
+  the AI gates like a doc-only PR. `unit` still runs, so text-fidelity tests (e.g. legal texts)
+  keep guarding the content. Default empty = v3 behaviour.
 - **Cheap before expensive.** `e2e` and the AI gates only start after `lint` + `typecheck` are
   green (they are in `needs`), so a lint/type error never burns a Playwright run or LLM quota.
 - **Playwright browsers are cached** on `~/.cache/ms-playwright`, keyed on OS + the installed
@@ -51,10 +55,14 @@ CRITICAL findings prominently and folds ADVISORY findings into a `<details>` blo
 name: PR Gates
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, edited, labeled, unlabeled]
+    # No `edited` (a title/body edit must not re-run the pipeline). labeled/unlabeled only
+    # matter for `jo-approved` (tier-3 schranke); every other label event is filtered below.
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
 
 concurrency:
-  group: pr-gates-${{ github.event.pull_request.number }}
+  # Irrelevant label events (e.g. the auto tier-* label) get their own group, so they can
+  # never cancel a real in-progress run.
+  group: pr-gates-${{ github.event.pull_request.number }}-${{ (contains(fromJSON('["labeled","unlabeled"]'), github.event.action) && github.event.label.name != 'jo-approved') && 'label-noise' || 'run' }}
   cancel-in-progress: true
 
 # REQUIRED: a called workflow's job permissions are capped by the caller's grant, and the
@@ -68,8 +76,13 @@ permissions:
 
 jobs:
   gates:
+    if: ${{ !contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || github.event.label.name == 'jo-approved' }}
     uses: Jobi0202/sidehustle-ci/.github/workflows/pr-gates-reusable.yml@main
     secrets: inherit
+    # Optional: repo text paths treated like docs (skip e2e + AI gates, unit still runs).
+    # with:
+    #   content_paths: |
+    #     src/content/*
 
   # Re-exports the aggregate result under the stable check name "Gates Green" that branch
   # protection requires. Reusable job checks are always prefixed "gates / ...", so keeping
@@ -77,7 +90,7 @@ jobs:
   gates-green:
     name: Gates Green
     needs: [gates]
-    if: always()
+    if: ${{ always() && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || github.event.label.name == 'jo-approved') }}
     runs-on: ubuntu-latest
     steps:
       - run: |
@@ -111,5 +124,7 @@ propagation. Snapshot tags are also published for anyone who prefers an immutabl
 - **`v2`** — adds the `merge_mode` input (`auto` | `direct`) for Free-plan hands-off merge.
 - **`v3`** — cost controls (doc-only skip, cheap-before-expensive, Playwright cache) +
   advisory `eval-gate` + tier-gated, delta-aware Gate 3.
+- `main` (after v3) — `content_paths` input; caller template without `edited` and with
+  label-noise filtering.
 
 Bump the tag (or just push `main`) to roll out a central change.
